@@ -1,0 +1,665 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { 
+  Send, 
+  Mic, 
+  Image as ImageIcon, 
+  Phone, 
+  PhoneOff, 
+  Wifi, 
+  WifiOff, 
+  User, 
+  Terminal, 
+  Zap, 
+  Copy, 
+  CheckCircle2, 
+  XCircle,
+  Clock,
+  Trash2,
+  Settings,
+  Shield
+} from 'lucide-react';
+
+/**
+ * INDEXED DB LOGIC
+ * Manages local persistence for messages and media.
+ */
+const DB_NAME = 'NeonSyncDB';
+const STORE_NAME = 'messages';
+
+const initDB = () => {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+};
+
+const saveMessageLocally = async (msg) => {
+  const db = await initDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.add(msg);
+    tx.oncomplete = () => resolve();
+  });
+};
+
+const getLocalMessages = async () => {
+  const db = await initDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const request = store.getAll();
+    request.onsuccess = () => resolve(request.result);
+  });
+};
+
+const clearLocalHistory = async () => {
+  const db = await initDB();
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  tx.objectStore(STORE_NAME).clear();
+};
+
+/**
+ * COMPONENT: GLITCH TEXT
+ */
+const GlitchText = ({ children, className = "" }) => (
+  <span className={`relative inline-block ${className}`}>
+    <span className="relative z-10">{children}</span>
+    <span className="absolute top-0 left-0 -ml-1 text-cyan-400 opacity-30 animate-pulse blur-sm">{children}</span>
+    <span className="absolute top-0 left-0 ml-1 text-pink-500 opacity-30 animate-pulse blur-sm delay-75">{children}</span>
+  </span>
+);
+
+export default function App() {
+  // --- UI State ---
+  const [messages, setMessages] = useState([]);
+  const [inputText, setInputText] = useState('');
+  const [username, setUsername] = useState('');
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [showConfig, setShowConfig] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isCalling, setIsCalling] = useState(false);
+  const [typing, setTyping] = useState(false);
+  const [peerTyping, setPeerTyping] = useState(false);
+  
+  // --- WebRTC State ---
+  const [connectionStatus, setConnectionStatus] = useState('disconnected'); // disconnected, connecting, connected
+  const [sdpInput, setSdpInput] = useState('');
+  const [generatedSdp, setGeneratedSdp] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  // --- Refs ---
+  const pcRef = useRef(null);
+  const dcRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+  const scrollRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+
+  // --- Initialize ---
+  useEffect(() => {
+    const storedName = localStorage.getItem('neon_username') || `USER_${Math.floor(Math.random() * 9000 + 1000)}`;
+    setUsername(storedName);
+    loadHistory();
+  }, []);
+
+  useEffect(() => {
+    scrollRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, peerTyping]);
+
+  const loadHistory = async () => {
+    const history = await getLocalMessages();
+    setMessages(history);
+  };
+
+  const updateUsername = (name) => {
+    setUsername(name);
+    localStorage.setItem('neon_username', name);
+  };
+
+  // --- WebRTC Core ---
+  const createPeerConnection = () => {
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'connected') setConnectionStatus('connected');
+      if (pc.iceConnectionState === 'disconnected') setConnectionStatus('disconnected');
+    };
+
+    pc.onicecandidate = (event) => {
+      if (!event.candidate) {
+        setGeneratedSdp(btoa(JSON.stringify(pc.localDescription)));
+      }
+    };
+
+    pc.ontrack = (event) => {
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+      }
+    };
+
+    pcRef.current = pc;
+    return pc;
+  };
+
+  const initDataChannel = (channel) => {
+    channel.onopen = () => setConnectionStatus('connected');
+    channel.onclose = () => setConnectionStatus('disconnected');
+    channel.onmessage = async (e) => {
+      const data = JSON.parse(e.data);
+      if (data.type === 'typing') {
+        setPeerTyping(data.value);
+      } else {
+        const msg = { 
+          ...data, 
+          id: Date.now(), 
+          sender: 'peer', 
+          timestamp: new Date().toLocaleTimeString() 
+        };
+        setMessages(prev => [...prev, msg]);
+        await saveMessageLocally(msg);
+      }
+    };
+    dcRef.current = channel;
+  };
+
+  const handleStartConnection = async () => {
+    const pc = createPeerConnection();
+    const dc = pc.createDataChannel('neon-chat');
+    initDataChannel(dc);
+    
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    setShowConfig(true);
+  };
+
+  const handleAcceptOffer = async () => {
+    if (!sdpInput) return;
+    try {
+      const pc = createPeerConnection();
+      pc.ondatachannel = (e) => initDataChannel(e.channel);
+      
+      const offer = JSON.parse(atob(sdpInput));
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      setSdpInput('');
+      setShowConfig(true);
+    } catch (err) {
+      console.error("Failed to parse offer", err);
+    }
+  };
+
+  const handleFinalizeAnswer = async () => {
+    if (!sdpInput || !pcRef.current) return;
+    try {
+      const answer = JSON.parse(atob(sdpInput));
+      await pcRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+      setSdpInput('');
+      setShowConfig(false);
+    } catch (err) {
+      console.error("Failed to finalize answer", err);
+    }
+  };
+
+  // --- Messaging Actions ---
+  const handleSend = async (type = 'text', content = null) => {
+    const payload = content || inputText;
+    if (!payload && type === 'text') return;
+
+    const msg = {
+      type,
+      content: payload,
+      user: username,
+      timestamp: new Date().toLocaleTimeString(),
+      sender: 'me'
+    };
+
+    // Send via P2P
+    if (dcRef.current && dcRef.current.readyState === 'open') {
+      dcRef.current.send(JSON.stringify(msg));
+    }
+
+    // Save locally
+    const storedMsg = { ...msg, id: Date.now() };
+    setMessages(prev => [...prev, storedMsg]);
+    await saveMessageLocally(storedMsg);
+
+    if (type === 'text') setInputText('');
+  };
+
+  const sendTyping = (isTyping) => {
+    if (dcRef.current && dcRef.current.readyState === 'open') {
+      dcRef.current.send(JSON.stringify({ type: 'typing', value: isTyping }));
+    }
+  };
+
+  // --- Media Features ---
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      handleSend('image', event.target.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const startVoiceRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (e) => audioChunksRef.current.push(e.data);
+      recorder.onstop = () => {
+        const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const reader = new FileReader();
+        reader.onloadend = () => handleSend('voice', reader.result);
+        reader.readAsDataURL(audioBlob);
+        stream.getTracks().forEach(track => track.stop());
+      };
+
+      recorder.start();
+      setIsRecording(true);
+    } catch (err) {
+      console.error("Mic access denied", err);
+    }
+  };
+
+  const stopVoiceRecording = () => {
+    if (mediaRecorderRef.current && isRecording) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+    }
+  };
+
+  const toggleCall = async () => {
+    if (isCalling) {
+      pcRef.current?.getSenders().forEach(sender => {
+        if (sender.track?.kind === 'audio') pcRef.current.removeTrack(sender);
+      });
+      setIsCalling(false);
+    } else {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach(track => pcRef.current.addTrack(track, stream));
+        setIsCalling(true);
+      } catch (err) {
+        console.error("Call failed", err);
+      }
+    }
+  };
+
+  // --- Copy to Clipboard ---
+  const copySdp = () => {
+    const textArea = document.createElement("textarea");
+    textArea.value = generatedSdp;
+    document.body.appendChild(textArea);
+    textArea.select();
+    document.execCommand('copy');
+    document.body.removeChild(textArea);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="flex h-screen bg-[#050505] text-cyan-50 overflow-hidden font-mono selection:bg-pink-500/30">
+      {/* Dynamic Grid Background */}
+      <div className="fixed inset-0 pointer-events-none opacity-10" 
+           style={{ backgroundImage: 'linear-gradient(#00ffff 1px, transparent 1px), linear-gradient(90deg, #00ffff 1px, transparent 1px)', backgroundSize: '40px 40px' }} />
+
+      {/* Sidebar: Terminal View */}
+      <aside className={`${isSidebarOpen ? 'w-80' : 'w-0'} transition-all duration-300 border-r border-cyan-500/20 bg-[#0a0a0a]/80 backdrop-blur-xl flex flex-col z-20 overflow-hidden relative`}>
+        <div className="p-6 border-b border-cyan-500/20">
+          <div className="flex items-center gap-3 mb-6">
+            <div className="p-2 bg-cyan-500/10 rounded-lg border border-cyan-500/30 shadow-[0_0_15px_rgba(6,182,212,0.3)]">
+              <Zap className="text-cyan-400 w-6 h-6 animate-pulse" />
+            </div>
+            <div>
+              <h1 className="text-xl font-black tracking-tighter"><GlitchText>NEON-SYNC</GlitchText></h1>
+              <p className="text-[10px] text-cyan-500/60 uppercase tracking-widest">P2P Node v1.0.4</p>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <label className="text-[10px] text-cyan-500/60 uppercase">Local Identity</label>
+              <div className="flex items-center gap-2 p-2 bg-white/5 border border-white/10 rounded group transition-all focus-within:border-cyan-500/50">
+                <User className="w-4 h-4 text-cyan-400" />
+                <input 
+                  value={username} 
+                  onChange={(e) => updateUsername(e.target.value)}
+                  className="bg-transparent outline-none w-full text-sm" 
+                  placeholder="Enter alias..."
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[10px] text-cyan-500/60 uppercase">Network Status</label>
+              <div className={`flex items-center gap-2 p-2 border rounded text-xs font-bold ${
+                connectionStatus === 'connected' ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-400' : 
+                connectionStatus === 'connecting' ? 'border-yellow-500/30 bg-yellow-500/5 text-yellow-400' : 
+                'border-pink-500/30 bg-pink-500/5 text-pink-400'
+              }`}>
+                {connectionStatus === 'connected' ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+                {connectionStatus.toUpperCase()}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2">
+           <button 
+             onClick={() => setShowConfig(!showConfig)}
+             className="w-full flex items-center justify-between p-3 rounded bg-white/5 hover:bg-white/10 transition-colors border border-white/5 group"
+           >
+             <span className="flex items-center gap-3 text-sm">
+               <Shield className="w-4 h-4 text-pink-500" /> Connection Port
+             </span>
+             <Settings className="w-4 h-4 opacity-40 group-hover:rotate-90 transition-transform" />
+           </button>
+           
+           <button 
+             onClick={() => { if(confirm('Wipe local database?')) clearLocalHistory().then(() => setMessages([])); }}
+             className="w-full flex items-center gap-3 p-3 rounded bg-white/5 hover:bg-pink-500/10 text-pink-400 transition-colors border border-white/5 text-sm"
+           >
+             <Trash2 className="w-4 h-4" /> Purge Memory
+           </button>
+        </div>
+
+        <div className="p-4 bg-cyan-950/20 border-t border-cyan-500/10">
+          <div className="flex items-center gap-2 text-[10px] text-cyan-500/40">
+             <Terminal className="w-3 h-3" />
+             <span>Uptime: 2h 43m 12s</span>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Chat Area */}
+      <main className="flex-1 flex flex-col relative bg-[#050505]/40 backdrop-blur-sm">
+        {/* Header */}
+        <header className="h-16 flex items-center justify-between px-6 border-b border-cyan-500/20 bg-[#0a0a0a]/90 backdrop-blur-md z-10">
+          <div className="flex items-center gap-4">
+             <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="p-2 hover:bg-white/5 rounded-full transition-colors lg:hidden">
+               <User className="w-5 h-5" />
+             </button>
+             <div>
+               <h2 className="font-bold text-cyan-400 tracking-tight flex items-center gap-2">
+                 <span className={`w-2 h-2 rounded-full ${connectionStatus === 'connected' ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-pink-500'}`} />
+                 {connectionStatus === 'connected' ? 'SECURE_CHANNEL' : 'OFFLINE_MODE'}
+               </h2>
+               <p className="text-[10px] text-cyan-500/60 tracking-widest uppercase">Encryption: End-to-End P2P</p>
+             </div>
+          </div>
+          
+          <div className="flex items-center gap-2">
+            <button 
+              disabled={connectionStatus !== 'connected'}
+              onClick={toggleCall}
+              className={`p-2 rounded-lg border transition-all ${
+                isCalling 
+                  ? 'bg-pink-500/20 border-pink-500 text-pink-400 animate-pulse' 
+                  : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-400 hover:bg-cyan-500/20'
+              } disabled:opacity-20 disabled:cursor-not-allowed`}
+            >
+              {isCalling ? <PhoneOff className="w-5 h-5" /> : <Phone className="w-5 h-5" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Message Feed */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
+          {messages.length === 0 && (
+            <div className="h-full flex flex-col items-center justify-center opacity-20 pointer-events-none">
+              <Zap className="w-16 h-16 mb-4 text-cyan-500 animate-bounce" />
+              <p className="text-xl uppercase font-black tracking-widest text-center">No Data in Buffer<br/><span className="text-sm font-normal">Establish a secure link to sync.</span></p>
+            </div>
+          )}
+          
+          {messages.map((msg) => (
+            <div key={msg.id} className={`flex flex-col ${msg.sender === 'me' ? 'items-end' : 'items-start'} group animate-in slide-in-from-bottom-2 duration-300`}>
+              <div className="flex items-center gap-2 mb-1 px-1">
+                <span className={`text-[10px] uppercase tracking-tighter ${msg.sender === 'me' ? 'text-cyan-500' : 'text-pink-500'}`}>
+                  {msg.user}
+                </span>
+                <span className="text-[9px] text-white/20 italic">{msg.timestamp}</span>
+              </div>
+              
+              <div className={`relative max-w-[85%] md:max-w-[70%] p-4 rounded-2xl border ${
+                msg.sender === 'me' 
+                  ? 'bg-cyan-500/10 border-cyan-500/30 rounded-tr-none shadow-[0_0_15px_rgba(6,182,212,0.1)]' 
+                  : 'bg-white/5 border-white/10 rounded-tl-none'
+              }`}>
+                {msg.type === 'text' && <p className="text-sm leading-relaxed whitespace-pre-wrap">{msg.content}</p>}
+                
+                {msg.type === 'image' && (
+                  <div className="relative group/img overflow-hidden rounded-lg border border-white/10">
+                    <img src={msg.content} alt="Sync fragment" className="max-w-full h-auto object-cover transition-transform duration-500 group-hover/img:scale-105" />
+                  </div>
+                )}
+
+                {msg.type === 'voice' && (
+                  <div className="flex items-center gap-3">
+                    <div className="p-2 bg-pink-500/20 rounded-full">
+                      <Mic className="w-4 h-4 text-pink-400" />
+                    </div>
+                    <audio controls className="h-8 max-w-[200px] brightness-150 grayscale invert contrast-200">
+                      <source src={msg.content} type="audio/webm" />
+                    </audio>
+                  </div>
+                )}
+                
+                <div className={`absolute top-0 ${msg.sender === 'me' ? 'right-0' : 'left-0'} w-full h-full -z-10 bg-gradient-to-br ${msg.sender === 'me' ? 'from-cyan-500/5 to-transparent' : 'from-pink-500/5 to-transparent'} opacity-0 group-hover:opacity-100 transition-opacity rounded-2xl`} />
+              </div>
+            </div>
+          ))}
+
+          {peerTyping && (
+            <div className="flex items-center gap-2 text-[10px] text-pink-500 animate-pulse">
+              <Terminal className="w-3 h-3" />
+              <span>PEER_ENTITY IS TYPING...</span>
+            </div>
+          )}
+          
+          <div ref={scrollRef} />
+        </div>
+
+        {/* Input Dock */}
+        <div className="p-6 bg-[#0a0a0a]/90 border-t border-cyan-500/20 backdrop-blur-xl">
+          <div className="max-w-4xl mx-auto flex items-end gap-3">
+            <div className="flex-1 bg-white/5 border border-white/10 rounded-2xl p-2 transition-all focus-within:border-cyan-500/50 shadow-inner group">
+              <textarea 
+                value={inputText}
+                onFocus={() => sendTyping(true)}
+                onBlur={() => sendTyping(false)}
+                onChange={(e) => setInputText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                rows={1}
+                className="w-full bg-transparent border-none outline-none p-3 text-sm resize-none custom-scrollbar min-h-[44px] max-h-32"
+                placeholder="Transmit encrypted packets..."
+              />
+              <div className="flex items-center justify-between px-2 pb-1 opacity-40 group-focus-within:opacity-100 transition-opacity">
+                <div className="flex items-center gap-1">
+                  <label className="p-2 hover:bg-white/10 rounded-xl cursor-pointer transition-colors" title="Send Visual Data">
+                    <ImageIcon className="w-4 h-4 text-cyan-400" />
+                    <input type="file" className="hidden" accept="image/*" onChange={handleImageUpload} />
+                  </label>
+                  <button 
+                    onMouseDown={startVoiceRecording}
+                    onMouseUp={stopVoiceRecording}
+                    onMouseLeave={stopVoiceRecording}
+                    onTouchStart={startVoiceRecording}
+                    onTouchEnd={stopVoiceRecording}
+                    className={`p-2 hover:bg-white/10 rounded-xl transition-all ${isRecording ? 'text-pink-500 bg-pink-500/10 scale-125' : 'text-cyan-400'}`}
+                    title="Transmit Voice Wave"
+                  >
+                    <Mic className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="text-[9px] text-cyan-500/40 font-bold uppercase tracking-widest">
+                  Buffer: {inputText.length} bytes
+                </div>
+              </div>
+            </div>
+            
+            <button 
+              onClick={() => handleSend()}
+              className="bg-cyan-500 hover:bg-cyan-400 text-[#050505] p-4 rounded-2xl shadow-[0_0_20px_rgba(6,182,212,0.4)] transition-all hover:scale-105 active:scale-95 group"
+            >
+              <Send className="w-6 h-6 group-hover:translate-x-1 group-hover:-translate-y-1 transition-transform" />
+            </button>
+          </div>
+        </div>
+
+        {/* Hidden Audio for Calls */}
+        <audio ref={remoteAudioRef} autoPlay />
+      </main>
+
+      {/* Connection Wizard Modal */}
+      {showConfig && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-[#050505]/80 backdrop-blur-xl">
+          <div className="bg-[#0a0a0a] border-2 border-cyan-500/40 rounded-3xl p-8 max-w-xl w-full shadow-[0_0_50px_rgba(0,255,255,0.15)] relative overflow-hidden group">
+            <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-cyan-500 to-transparent" />
+            
+            <div className="flex items-center justify-between mb-8">
+              <h2 className="text-2xl font-black italic tracking-tighter italic"><GlitchText>ESTABLISH_LINK</GlitchText></h2>
+              <button onClick={() => setShowConfig(false)} className="p-2 hover:bg-white/5 rounded-full transition-colors">
+                <XCircle className="w-6 h-6 text-pink-500" />
+              </button>
+            </div>
+
+            <div className="space-y-8">
+              {/* Step 1: Offer Generation */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-cyan-500 font-bold uppercase tracking-widest">Step 01: Create Offer</span>
+                  <button 
+                    onClick={handleStartConnection}
+                    className="text-[10px] bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 px-3 py-1 rounded border border-cyan-500/30 transition-all"
+                  >
+                    Regenerate Key
+                  </button>
+                </div>
+                {generatedSdp ? (
+                  <div className="relative group/sdp">
+                    <textarea 
+                      readOnly 
+                      value={generatedSdp} 
+                      className="w-full bg-[#050505] border border-white/10 rounded-xl p-3 text-[10px] h-24 font-mono text-cyan-500/70 focus:outline-none"
+                    />
+                    <button 
+                      onClick={copySdp}
+                      className="absolute top-2 right-2 p-2 bg-cyan-500 text-[#050505] rounded-lg opacity-0 group-hover/sdp:opacity-100 transition-opacity flex items-center gap-2 text-xs font-bold"
+                    >
+                      {copied ? <CheckCircle2 className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copied ? 'SYNCED' : 'COPY KEY'}
+                    </button>
+                    <p className="text-[9px] text-cyan-500/40 mt-1 italic">Send this key to your peer. They must paste it as "Remote Offer".</p>
+                  </div>
+                ) : (
+                  <button 
+                    onClick={handleStartConnection}
+                    className="w-full py-6 border-2 border-dashed border-cyan-500/20 rounded-xl hover:border-cyan-500/50 transition-colors flex flex-col items-center gap-2 group"
+                  >
+                    <Zap className="w-8 h-8 text-cyan-500 group-hover:animate-bounce" />
+                    <span className="text-sm font-bold uppercase">Generate New Handshake</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="h-px bg-white/5" />
+
+              {/* Step 2: Accept Offer/Answer */}
+              <div className="space-y-4">
+                <span className="text-xs text-cyan-500 font-bold uppercase tracking-widest">Step 02: Handle Handshake</span>
+                <textarea 
+                  value={sdpInput} 
+                  onChange={(e) => setSdpInput(e.target.value)}
+                  placeholder="Paste Peer Key Here..." 
+                  className="w-full bg-[#050505] border border-white/10 rounded-xl p-3 text-[10px] h-24 font-mono text-white focus:border-pink-500/50 focus:outline-none transition-colors"
+                />
+                <div className="flex gap-4">
+                  <button 
+                    onClick={handleAcceptOffer}
+                    disabled={!sdpInput}
+                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-30 text-[#050505] py-3 rounded-xl font-bold uppercase text-xs tracking-widest transition-all"
+                  >
+                    Process Offer
+                  </button>
+                  <button 
+                    onClick={handleFinalizeAnswer}
+                    disabled={!sdpInput}
+                    className="flex-1 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-30 text-[#050505] py-3 rounded-xl font-bold uppercase text-xs tracking-widest transition-all"
+                  >
+                    Finalize Answer
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-8 pt-6 border-t border-white/5">
+               <div className="flex items-center gap-4 text-[9px] text-cyan-500/40 uppercase">
+                  <div className="flex items-center gap-1"><Shield className="w-3 h-3" /> STUN: Google</div>
+                  <div className="flex items-center gap-1"><Clock className="w-3 h-3" /> TTL: 300s</div>
+                  <div className="ml-auto">Protocol: WEBRTC-DC/1.0</div>
+               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Styles */}
+      <style dangerouslySetInnerHTML={{ __html: `
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;900&family=Rajdhani:wght@300;500;700&display=swap');
+        
+        body {
+          font-family: 'Rajdhani', sans-serif;
+        }
+
+        h1, h2, .font-black {
+          font-family: 'Orbitron', sans-serif;
+        }
+
+        .custom-scrollbar::-webkit-scrollbar {
+          width: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+          background: rgba(255, 255, 255, 0.05);
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+          background: rgba(0, 255, 255, 0.2);
+          border-radius: 2px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+          background: rgba(0, 255, 255, 0.4);
+        }
+
+        @keyframes pulse-slow {
+          0%, 100% { opacity: 0.3; }
+          50% { opacity: 0.6; }
+        }
+
+        .animate-pulse-slow {
+          animation: pulse-slow 4s infinite ease-in-out;
+        }
+      `}} />
+    </div>
+  );
+}
